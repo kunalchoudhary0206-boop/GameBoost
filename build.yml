@@ -1,0 +1,665 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Project files banao
+        run: |
+          mkdir -p app/src/main/java/com/example/gameboost
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GameBoost"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.gameboost"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.gameboost"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 4
+                  versionName = "1.3"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <queries>
+                  <package android:name="moe.shizuku.manager" />
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Game Boost (Shizuku)"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="screenSize|smallestScreenSize|screenLayout|density|orientation|keyboardHidden|uiMode"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/gameboost/MainActivity.kt <<'EOF'
+          package com.example.gameboost
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.TextView
+          import rikka.shizuku.Shizuku
+          import kotlin.concurrent.thread
+
+          /**
+           * Game Boost (Shizuku)
+           * Sirf system-level settings badalta hai. Game ki files ya memory ko haath nahi lagata.
+           */
+          class MainActivity : Activity() {
+
+              private lateinit var statusView: TextView
+              private lateinit var logView: TextView
+              private lateinit var pkgInput: EditText
+              private lateinit var autoSpin: Spinner
+              private val autoPcts = listOf(85, 75, 67, 60, 50, 40, 30)
+
+              private val reqCode = 4242
+
+              private val permListener = Shizuku.OnRequestPermissionResultListener { _, grant ->
+                  runOnUiThread {
+                      refreshStatus()
+                      if (grant == PackageManager.PERMISSION_GRANTED) {
+                          log("Permission mil gayi.")
+                      } else {
+                          log("Permission nahi mili. Shizuku app mein is app ko Allow karo.")
+                      }
+                  }
+              }
+              private val binderListener = Shizuku.OnBinderReceivedListener { runOnUiThread { refreshStatus() } }
+              private val deadListener = Shizuku.OnBinderDeadListener { runOnUiThread { refreshStatus() } }
+
+              // ---------------------------------------------------------------- UI
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun button(label: String, onClick: () -> Unit): Button = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  setOnClickListener { onClick() }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(28), dp(16), dp(16))
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Game Boost (Shizuku)"
+                      textSize = 22f
+                  })
+
+                  statusView = TextView(this).apply { setPadding(0, dp(8), 0, dp(8)) }
+                  root.addView(statusView)
+
+                  root.addView(button("Permission do") { requestPerm() })
+
+                  pkgInput = EditText(this).apply {
+                      setText(prefs().getString("pkg", "com.pubg.imobile"))
+                      hint = "Game ka package name"
+                      setSingleLine()
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Game package (BGMI = com.pubg.imobile)"
+                      setPadding(0, dp(12), 0, 0)
+                  })
+                  root.addView(pkgInput)
+                  root.addView(button("Game chuno (installed list se)") { pickGame() })
+
+                  root.addView(button("Boost + Game kholo") { boostAndLaunch() })
+                  root.addView(button("Sirf Boost") { boostOnly() })
+                  root.addView(button("Cache saaf karo (khelne se pehle)") { clearCache() })
+
+                  root.addView(TextView(this).apply {
+                      text = "Resolution kam karo (jitna kam %, utna FPS zyada par screen dhundhli):"
+                      setPadding(0, dp(12), 0, 0)
+                  })
+                  for (group in listOf(listOf(85, 75, 67, 60), listOf(50, 40, 30))) {
+                      val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      for (p in group) {
+                          val b = button("$p%") { scale(p) }
+                          row.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                      }
+                      root.addView(row)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Khelne ke baad Reset dabana mat bhoolna. Phone restart hone par Shizuku band ho jaata hai, aur reset ke liye use dobara Start karna padega."
+                      textSize = 12f
+                  })
+
+                  root.addView(button("Sab normal karo (Reset)") { resetAll() })
+
+                  root.addView(TextView(this).apply {
+                      text = "Auto mode: game khulte hi boost, band hote hi reset"
+                      textSize = 16f
+                      setPadding(0, dp(18), 0, dp(4))
+                  })
+                  autoSpin = Spinner(this).apply {
+                      adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, autoPcts.map { "$it%" })
+                      setSelection(3)
+                  }
+                  root.addView(autoSpin)
+                  val autoRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  autoRow.addView(button("Auto ON") { autoOn() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  autoRow.addView(button("Auto OFF") { autoOff() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(autoRow)
+                  root.addView(button("Game ke time band karne wale apps chuno") { pickKill() })
+
+                  root.addView(TextView(this).apply {
+                      text = "MIUI ke faltu system apps (analytics, ads). Baad mein wapas on kar sakte ho."
+                      textSize = 12f
+                      setPadding(0, dp(18), 0, 0)
+                  })
+                  root.addView(button("MIUI faltu apps band karo") { bloatOff() })
+                  root.addView(button("MIUI apps wapas on karo") { bloatOn() })
+
+                  logView = TextView(this).apply {
+                      setTextIsSelectable(true)
+                      textSize = 12f
+                      setPadding(0, dp(12), 0, 0)
+                  }
+                  root.addView(logView)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+
+                  Shizuku.addBinderReceivedListenerSticky(binderListener)
+                  Shizuku.addBinderDeadListener(deadListener)
+                  Shizuku.addRequestPermissionResultListener(permListener)
+                  refreshStatus()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refreshStatus()
+              }
+
+              override fun onDestroy() {
+                  Shizuku.removeBinderReceivedListener(binderListener)
+                  Shizuku.removeBinderDeadListener(deadListener)
+                  Shizuku.removeRequestPermissionResultListener(permListener)
+                  super.onDestroy()
+              }
+
+              private fun log(msg: String) {
+                  logView.append(msg + "\n")
+              }
+
+              private fun post(msg: String) = runOnUiThread { log(msg) }
+
+              private fun refreshStatus() {
+                  statusView.text = when {
+                      !Shizuku.pingBinder() ->
+                          "Shizuku chalu nahi hai. Shizuku app kholo aur Wireless debugging se Start karo."
+                      Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED ->
+                          "Shizuku chalu hai. Ab 'Permission do' dabao."
+                      else -> "Ready. Shizuku connected."
+                  }
+              }
+
+              // ---------------------------------------------------------------- Shizuku
+
+              private fun requestPerm() {
+                  if (!Shizuku.pingBinder()) {
+                      log("Shizuku chalu nahi hai.")
+                      return
+                  }
+                  if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                      log("Permission pehle se hai.")
+                      return
+                  }
+                  if (Shizuku.shouldShowRequestPermissionRationale()) {
+                      log("Pehle Deny ho chuka hai. Shizuku app mein is app ko Allow karo.")
+                      return
+                  }
+                  Shizuku.requestPermission(reqCode)
+              }
+
+              private fun ready(): Boolean {
+                  if (!Shizuku.pingBinder()) {
+                      log("Shizuku chalu nahi hai.")
+                      return false
+                  }
+                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                      log("Pehle 'Permission do' dabao.")
+                      return false
+                  }
+                  return true
+              }
+
+              /** Shizuku ke through shell command chalata hai. Background thread se hi bulao. */
+              private fun sh(cmd: String): String {
+                  // newProcess Shizuku API 13 mein private hai, isliye reflection.
+                  val m = Shizuku::class.java.getDeclaredMethod(
+                      "newProcess",
+                      Array<String>::class.java,
+                      Array<String>::class.java,
+                      String::class.java
+                  )
+                  m.isAccessible = true
+                  val p = m.invoke(null, arrayOf("sh", "-c", "($cmd\n) 2>&1"), null, null) as Process
+                  val out = p.inputStream.bufferedReader().readText()
+                  p.waitFor()
+                  return out.trim()
+              }
+
+              /** Command chalata hai aur input ko uske stdin mein bhejta hai (file likhne ke liye). */
+              private fun shIn(cmd: String, input: String): String {
+                  val m = Shizuku::class.java.getDeclaredMethod(
+                      "newProcess",
+                      Array<String>::class.java,
+                      Array<String>::class.java,
+                      String::class.java
+                  )
+                  m.isAccessible = true
+                  val p = m.invoke(null, arrayOf("sh", "-c", "($cmd\n) 2>&1"), null, null) as Process
+                  p.outputStream.use { it.write(input.toByteArray()) }
+                  val out = p.inputStream.bufferedReader().readText()
+                  p.waitFor()
+                  return out.trim()
+              }
+
+              private fun work(block: () -> Unit) {
+                  if (!ready()) return
+                  thread {
+                      try {
+                          block()
+                      } catch (e: Throwable) {
+                          post("Error: ${e.message}")
+                      }
+                  }
+              }
+
+              // ---------------------------------------------------------------- Actions
+
+              private fun pkgOrNull(): String? {
+                  val p = pkgInput.text.toString().trim()
+                  val ok = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+").matches(p)
+                  if (!ok) return null
+                  prefs().edit().putString("pkg", p).apply()
+                  return p
+              }
+
+              private fun boostOnly() {
+                  val pkg = pkgOrNull()
+                  if (pkg == null) {
+                      log("Package name galat hai.")
+                      return
+                  }
+                  work { doBoost(pkg) }
+              }
+
+              private fun boostAndLaunch() {
+                  val pkg = pkgOrNull()
+                  if (pkg == null) {
+                      log("Package name galat hai.")
+                      return
+                  }
+                  work {
+                      doBoost(pkg)
+                      runOnUiThread {
+                          val intent = packageManager.getLaunchIntentForPackage(pkg)
+                          if (intent != null) startActivity(intent) else log("Game installed nahi mila: $pkg")
+                      }
+                  }
+              }
+
+              private fun doBoost(pkg: String) {
+                  post("--- Boost shuru ---")
+                  val quick = listOf(
+                      "settings put global window_animation_scale 0.5",
+                      "settings put global transition_animation_scale 0.5",
+                      "settings put global animator_duration_scale 0.5",
+                      "settings put global low_power 0"   // battery saver band (wo CPU slow karta hai)
+                  )
+                  for (c in quick) {
+                      val out = sh(c)
+                      post("$ $c" + if (out.isEmpty()) "  OK" else "\n$out")
+                  }
+                  val kill = prefs().getStringSet("kill", emptySet()).orEmpty().filter { it != pkg }
+                  if (kill.isNotEmpty()) {
+                      post(kill.size.toString() + " apps band kar raha hoon...")
+                      for (k in kill) sh("am force-stop $k")
+                  }
+                  post("Game compile ho raha hai (1-2 minute lag sakte hain)...")
+                  val out = sh("cmd package compile -m speed -f $pkg")
+                  val compiled = out.isEmpty() || out.contains("Success")
+                  post(if (compiled) "Compile: ho gaya" else "Compile nahi hua ($out). Koi baat nahi, ye zaroori nahi hai.")
+                  post("--- Settings lag gayi. Behtar hoga recents se baaki apps band kar do ---")
+              }
+
+              private fun launcherApps(): List<Pair<String, String>> {
+                  val pm = packageManager
+                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  return pm.queryIntentActivities(intent, 0)
+                      .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+                      .filter { it.first != packageName && !it.first.startsWith("moe.shizuku") }
+                      .distinctBy { it.first }
+                      .sortedBy { it.second.lowercase() }
+              }
+
+              private fun pickKill() {
+                  val apps = launcherApps()
+                  val saved = prefs().getStringSet("kill", emptySet()).orEmpty()
+                  val checked = BooleanArray(apps.size) { apps[it].first in saved }
+                  AlertDialog.Builder(this)
+                      .setTitle("Game ke time band karne wale apps")
+                      .setMultiChoiceItems(apps.map { it.second }.toTypedArray(), checked) { _, i, on -> checked[i] = on }
+                      .setPositiveButton("Save") { _, _ ->
+                          val set = apps.indices.filter { checked[it] }.map { apps[it].first }.toSet()
+                          prefs().edit().putStringSet("kill", set).apply()
+                          log("Save ho gaya: " + set.size + " apps. Inhe Boost ke time band kiya jayega (unke notification tab tak nahi aayenge jab tak khologe nahi).")
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private val bloat = listOf(
+                  "com.miui.analytics", "com.miui.msa.global", "com.xiaomi.mipicks",
+                  "com.miui.bugreport", "com.miui.hybrid", "com.miui.hybrid.accessory"
+              )
+
+              private fun bloatOff() {
+                  work {
+                      for (p in bloat) {
+                          val o = sh("pm disable-user --user 0 $p")
+                          post(p + ": " + o.lines().firstOrNull().orEmpty())
+                      }
+                      post("Ho gaya. Wapas on karne ke liye 'MIUI apps wapas on karo' dabao.")
+                  }
+              }
+
+              private fun bloatOn() {
+                  work {
+                      for (p in bloat) {
+                          val o = sh("pm enable --user 0 $p")
+                          post(p + ": " + o.lines().firstOrNull().orEmpty())
+                      }
+                      post("Wapas on ho gaye.")
+                  }
+              }
+
+              private fun calcScale(percent: Int): Triple<Int, Int, Int>? {
+                  val sm = Regex("Physical size:\\s*(\\d+)x(\\d+)").find(sh("wm size"))
+                  val dm = Regex("Physical density:\\s*(\\d+)").find(sh("wm density"))
+                  if (sm == null || dm == null) {
+                      post("Screen size padh nahi paya.")
+                      return null
+                  }
+                  val w = sm.groupValues[1].toInt()
+                  val h = sm.groupValues[2].toInt()
+                  val d = dm.groupValues[1].toInt()
+                  return Triple((w * percent / 100) / 2 * 2, (h * percent / 100) / 2 * 2, (d * percent / 100).coerceAtLeast(120))
+              }
+
+              /** Ye script phone ke shell mein chalti rehti hai: game focus mein aate hi boost, band hone ke baad reset. */
+              private fun buildWatcher(pkg: String, w: Int, h: Int, d: Int, kill: List<String>): String {
+                  val kl = kill.joinToString("\n") { "  am force-stop $it" }
+                  return listOf(
+                      "#!/system/bin/sh",
+                      "echo \$\$ > /data/local/tmp/gb_watch.pid",
+                      "PKG=$pkg",
+                      "ON=0",
+                      "MISS=0",
+                      "apply() {",
+                      "  wm size ${w}x$h",
+                      "  wm density $d",
+                      "  settings put global window_animation_scale 0.5",
+                      "  settings put global transition_animation_scale 0.5",
+                      "  settings put global animator_duration_scale 0.5",
+                      kl,
+                      "}",
+                      "restore() {",
+                      "  wm size reset",
+                      "  wm density reset",
+                      "  settings put global window_animation_scale 1.0",
+                      "  settings put global transition_animation_scale 1.0",
+                      "  settings put global animator_duration_scale 1.0",
+                      "}",
+                      "while true; do",
+                      "  F=\$(dumpsys window | grep mCurrentFocus)",
+                      "  case \"\$F\" in",
+                      "    *\"\$PKG\"*)",
+                      "      MISS=0",
+                      "      if [ \"\$ON\" = \"0\" ]; then apply; ON=1; fi",
+                      "      ;;",
+                      "    *)",
+                      "      if [ \"\$ON\" = \"1\" ]; then",
+                      "        MISS=\$((MISS+1))",
+                      "        if [ \"\$MISS\" -ge 4 ]; then restore; ON=0; MISS=0; fi",
+                      "      fi",
+                      "      ;;",
+                      "  esac",
+                      "  sleep 3",
+                      "done",
+                      ""
+                  ).joinToString("\n")
+              }
+
+              private fun autoOn() {
+                  val pkg = pkgOrNull()
+                  if (pkg == null) {
+                      log("Package name galat hai.")
+                      return
+                  }
+                  val pct = autoPcts[autoSpin.selectedItemPosition]
+                  work {
+                      val sc = calcScale(pct) ?: return@work
+                      val kill = prefs().getStringSet("kill", emptySet()).orEmpty().filter { it != pkg }
+                      shIn("cat > /data/local/tmp/gb_watch.sh", buildWatcher(pkg, sc.first, sc.second, sc.third, kill))
+                      sh("[ -f /data/local/tmp/gb_watch.pid ] && kill \$(cat /data/local/tmp/gb_watch.pid) 2>/dev/null; rm -f /data/local/tmp/gb_watch.pid")
+                      sh("nohup sh /data/local/tmp/gb_watch.sh >/dev/null 2>&1 </dev/null &")
+                      post("Auto mode ON. Game khulte hi " + pct + "% resolution lagegi, aur game band hone ke lagbhag 12 second baad normal.")
+                      post("Dhyan: Shizuku band hone ya phone restart par Auto mode ruk jaata hai. Tab Shizuku dobara Start karke Auto ON dabao.")
+                  }
+              }
+
+              private fun autoOff() {
+                  work {
+                      sh("[ -f /data/local/tmp/gb_watch.pid ] && kill \$(cat /data/local/tmp/gb_watch.pid) 2>/dev/null; rm -f /data/local/tmp/gb_watch.pid /data/local/tmp/gb_watch.sh")
+                      sh("wm size reset")
+                      sh("wm density reset")
+                      sh("settings put global window_animation_scale 1.0")
+                      sh("settings put global transition_animation_scale 1.0")
+                      sh("settings put global animator_duration_scale 1.0")
+                      post("Auto mode band. Sab normal kar diya.")
+                  }
+              }
+
+              private fun prefs() = getSharedPreferences("gb", Context.MODE_PRIVATE)
+
+              private fun pickGame() {
+                  val pm = packageManager
+                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(intent, 0)
+                      .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+                      .filter { it.first != packageName }
+                      .distinctBy { it.first }
+                      .sortedBy { it.second.lowercase() }
+                  if (apps.isEmpty()) {
+                      log("App ki list nahi mili.")
+                      return
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Game chuno")
+                      .setItems(apps.map { it.second + "\n" + it.first }.toTypedArray()) { _, i ->
+                          pkgInput.setText(apps[i].first)
+                          prefs().edit().putString("pkg", apps[i].first).apply()
+                          log("Game chuna: " + apps[i].second)
+                      }
+                      .show()
+              }
+
+              private fun clearCache() {
+                  work {
+                      post("Cache saaf ho raha hai...")
+                      val out = sh("pm trim-caches 999G")
+                      post(if (out.isEmpty()) "Cache saaf ho gaya. Game pehli baar thoda slow load ho sakta hai." else "Result: $out")
+                  }
+              }
+
+              private fun scale(percent: Int) {
+                  work {
+                      val sizeOut = sh("wm size")
+                      val denOut = sh("wm density")
+                      val sm = Regex("Physical size:\\s*(\\d+)x(\\d+)").find(sizeOut)
+                      val dm = Regex("Physical density:\\s*(\\d+)").find(denOut)
+                      if (sm == null || dm == null) {
+                          post("Screen size padh nahi paya:\n$sizeOut\n$denOut")
+                          return@work
+                      }
+                      val w = sm.groupValues[1].toInt()
+                      val h = sm.groupValues[2].toInt()
+                      val d = dm.groupValues[1].toInt()
+                      fun even(x: Int) = (x / 2) * 2
+                      val nw = even(w * percent / 100)
+                      val nh = even(h * percent / 100)
+                      val nd = (d * percent / 100).coerceAtLeast(120)
+                      post("Resolution: ${w}x$h -> ${nw}x$nh, density $d -> $nd")
+                      sh("wm size ${nw}x$nh")
+                      sh("wm density $nd")
+                      post("Ho gaya. Agar screen ajeeb lage to 'Sab normal karo' dabao.")
+                  }
+              }
+
+              private fun resetAll() {
+                  work {
+                      sh("wm size reset")
+                      sh("wm density reset")
+                      sh("settings put global window_animation_scale 1.0")
+                      sh("settings put global transition_animation_scale 1.0")
+                      sh("settings put global animator_duration_scale 1.0")
+                      post("Sab normal kar diya.")
+                  }
+              }
+          }
+          EOF
+
+      - name: Fixed signing key (agli APK upar se install ho sake)
+        run: |
+          mkdir -p ~/.android
+          echo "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" | base64 -d > ~/.android/debug.keystore
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: APK build karo
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameBoost-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Release mein APK daalo (seedha download ke liye)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "GameBoost v${{ github.run_number }}" --notes "Debug APK"
